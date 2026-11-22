@@ -1,6 +1,6 @@
 const endpoint = process.argv[2] || await fetch("http://127.0.0.1:9333/json/list")
   .then((response) => response.json())
-  .then((pages) => pages.find((page) => page.url.startsWith("http://127.0.0.1:4173"))?.webSocketDebuggerUrl);
+  .then((pages) => pages.find((page) => page.url.startsWith("http://127.0.0.1:4183"))?.webSocketDebuggerUrl);
 if (!endpoint) throw new Error("No Studio page is available on the Chrome DevTools endpoint at 127.0.0.1:9333");
 const socket = new WebSocket(endpoint);
 let sequence = 0;

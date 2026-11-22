@@ -55,14 +55,14 @@ npm run release
 npm start
 ```
 
-Open `http://127.0.0.1:4173`. For local Chrome testing, enable
+Open `http://127.0.0.1:4183`. For local Chrome testing, enable
 `chrome://flags/#enable-webmcp-testing`; production uses the Chrome 149+ origin
 trial or ChatGPT's WebMCP-capable in-app browser.
 
 Environment overrides:
 
 ```bash
-PORT=4173 \
+PORT=4183 \
 KUJO_BIN=/path/to/kujo \
 WORKCELL_BIN=/path/to/workcell/bin/workcell \
 EVAL_MAIN=/path/to/eval/main.kujo \

@@ -12,7 +12,7 @@ WorkingDirectory=/opt/workcell-studio
 Environment=NODE_ENV=production
 EnvironmentFile=/etc/workcell-studio/access.env
 Environment=HOST=127.0.0.1
-Environment=PORT=4173
+Environment=PORT=4183
 Environment=STUDIO_TRUST_PROXY=loopback
 Environment=STUDIO_DATA_ROOT=/var/lib/workcell-studio/data
 Environment=STUDIO_WORKCELL_TMP=/var/lib/workcell-studio

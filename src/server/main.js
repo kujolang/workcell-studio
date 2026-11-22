@@ -145,7 +145,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) { if (url.pathname.startsWith("/api/")) fail(res, error); else { res.writeHead(error?.code === "ENOENT" ? 404 : 500, securityHeaders); res.end("Not found"); } }
 });
 
-const port = Number(process.env.PORT || 4173); const host = process.env.HOST || "127.0.0.1";
+const port = Number(process.env.PORT || 4183); const host = process.env.HOST || "127.0.0.1";
 server.headersTimeout = 10000;
 server.requestTimeout = 15000;
 server.keepAliveTimeout = 5000;

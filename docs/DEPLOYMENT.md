@@ -40,7 +40,7 @@ bounded child processes, evidence storage, cancellation, and cleanup.
 ./scripts/release-gate.sh
 KUJO_BIN=/path/to/kujo ../workcell/bin/workcell doctor --backend docker --json
 npm start
-curl -fsS http://127.0.0.1:4173/api/ready
+curl -fsS http://127.0.0.1:4183/api/ready
 ```
 
 Install the reviewed service, cleanup service/timer, and Caddy template from

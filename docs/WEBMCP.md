@@ -49,7 +49,7 @@ repair loop. Deterministic registration/annotation tests run in `npm test`.
 
 The repository also exercises the real browser registration and invocation
 path. Start Studio, then launch Chrome 149+ with the WebMCP testing feature and
-DevTools on port 9333, open `http://127.0.0.1:4173`, and run:
+DevTools on port 9333, open `http://127.0.0.1:4183`, and run:
 
 ```bash
 npm run webmcp:smoke

@@ -17,25 +17,25 @@ cleanup() {
 }
 trap cleanup EXIT
 google-chrome --version
-STUDIO_DATA_ROOT="$DATA_ROOT/data" PORT=4173 node src/server/main.js >"$DATA_ROOT/server.log" 2>&1 &
+STUDIO_DATA_ROOT="$DATA_ROOT/data" PORT=4183 node src/server/main.js >"$DATA_ROOT/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 50); do
-  if curl -fsS http://127.0.0.1:4173/api/ready >/dev/null; then break; fi
+  if curl -fsS http://127.0.0.1:4183/api/ready >/dev/null; then break; fi
   sleep 0.2
 done
-curl -fsS http://127.0.0.1:4173/api/ready >/dev/null
+curl -fsS http://127.0.0.1:4183/api/ready >/dev/null
 google-chrome --headless --no-first-run --no-default-browser-check \
   --enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport \
   --remote-debugging-port=9333 --user-data-dir="$DATA_ROOT/chrome" \
-  http://127.0.0.1:4173 >"$DATA_ROOT/chrome.log" 2>&1 &
+  http://127.0.0.1:4183 >"$DATA_ROOT/chrome.log" 2>&1 &
 CHROME_PID=$!
 for _ in $(seq 1 600); do
   if ! kill -0 "$CHROME_PID" 2>/dev/null; then
     echo "Chrome exited before its debugging endpoint was ready" >&2
     exit 1
   fi
-  if curl -fsS http://127.0.0.1:9333/json/list | jq -e 'any(.[]; .url | startswith("http://127.0.0.1:4173"))' >/dev/null; then break; fi
+  if curl -fsS http://127.0.0.1:9333/json/list | jq -e 'any(.[]; .url | startswith("http://127.0.0.1:4183"))' >/dev/null; then break; fi
   sleep 0.2
 done
-curl -fsS http://127.0.0.1:9333/json/list | jq -e 'any(.[]; .url | startswith("http://127.0.0.1:4173"))' >/dev/null
+curl -fsS http://127.0.0.1:9333/json/list | jq -e 'any(.[]; .url | startswith("http://127.0.0.1:4183"))' >/dev/null
 timeout 240 npm run webmcp:smoke

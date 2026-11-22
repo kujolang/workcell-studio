@@ -18,7 +18,7 @@ Cloudflare DNS/proxy (DNS-only during initial validation)
     |
 Caddy :443
     |
-Studio :4173 on 127.0.0.1
+Studio :4183 on 127.0.0.1
     |
 Kujo Workcell + Kujo Eval
     |
@@ -112,7 +112,7 @@ Create a DigitalOcean Cloud Firewall attached only to this Droplet:
 | Outbound | TCP/UDP | all, for installation and image retrieval |
 | Outbound | ICMP | all |
 
-Do not expose port 4173, Docker ports 2375/2376, or any other inbound port.
+Do not expose port 4183, Docker ports 2375/2376, or any other inbound port.
 Workcell workload containers still use the sealed Docker network policy
 `none`; host outbound access is only for deployment and maintenance.
 
@@ -319,8 +319,8 @@ Caddy should obtain a public certificate automatically after DNS resolves and
 ports 80/443 are reachable. Verify locally and publicly:
 
 ```bash
-curl -fsS http://127.0.0.1:4173/api/health | jq .
-curl -fsS http://127.0.0.1:4173/api/ready | jq .
+curl -fsS http://127.0.0.1:4183/api/health | jq .
+curl -fsS http://127.0.0.1:4183/api/ready | jq .
 curl -fsS https://<HOSTNAME>/api/health | jq .
 curl -fsS https://<HOSTNAME>/api/ready | jq .
 curl -fsSI https://<HOSTNAME>/ | grep -Ei \
@@ -329,7 +329,7 @@ curl -fsSI https://<HOSTNAME>/ | grep -Ei \
 
 The public readiness response must be HTTP 200 with Kujo, Workcell, Eval, and
 the Docker runtime image ready. The Studio must never be directly reachable on
-public port 4173.
+public port 4183.
 
 After the complete acceptance test passes, Cloudflare proxying may be enabled.
 If enabled, set Cloudflare SSL/TLS mode to **Full (strict)**, rerun every public
