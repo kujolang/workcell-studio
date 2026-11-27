@@ -111,3 +111,43 @@ test("judge login is rate-limited independently of ordinary requests", async (t)
   const limited = await fetch(`${server.origin}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: accessCode }) });
   assert.equal(limited.status, 429);
 });
+
+test("an access session owns its workspace and bad requests leave Studio available", async (t) => {
+  const { origin } = await startServer(t);
+  const headers = { "Content-Type": "application/json" };
+  const login = async () => {
+    const response = await fetch(origin + "/api/auth/login", { method: "POST", headers, body: JSON.stringify({ code: accessCode }) });
+    assert.equal(response.status, 200);
+    return response.headers.get("set-cookie").split(";", 1)[0];
+  };
+  const first = await login();
+  const second = await login();
+  const created = await fetch(origin + "/api/projects", { method: "POST", headers: { ...headers, Cookie: first }, body: "{}" });
+  assert.equal(created.status, 201);
+  const workspace = created.headers.get("set-cookie").split(";", 1)[0];
+  const { project } = await created.json();
+  const other = await fetch(origin + "/api/state", { headers: { Cookie: `${second}; ${workspace}` } });
+  assert.equal((await other.json()).project, null);
+  assert.notEqual(other.headers.get("set-cookie").split(";", 1)[0], workspace);
+  const unfinished = await fetch(origin + `/api/projects/${project.id}/exports/${project.id}.tar.gz`, { headers: { Cookie: first } });
+  assert.equal(unfinished.status, 404);
+  const invalid = await fetch(origin + "/api/projects", { method: "POST", headers: { ...headers, Cookie: first }, body: "null" });
+  assert.equal(invalid.status, 400);
+  assert.equal((await fetch(origin + "/api/health")).status, 200);
+});
+
+test("readiness shares one set of probes and excludes deployment credentials", async (t) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "workcell-studio-readiness-"));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const log = path.join(temp, "calls.log");
+  const probe = path.join(temp, "probe");
+  await fs.writeFile(probe, `#!/usr/bin/env node
+if (process.env.STUDIO_ACCESS_CODE || process.env.STUDIO_TEST_AMBIENT) process.exit(2);
+require("node:fs").appendFileSync(${JSON.stringify(log)}, "probe\\n");
+console.log("fixture-ready");
+`, { mode: 0o700 });
+  const { origin } = await startServer(t, { KUJO_BIN: probe, WORKCELL_BIN: probe, STUDIO_TEST_AMBIENT: "synthetic" });
+  const responses = await Promise.all(Array.from({ length: 8 }, () => fetch(origin + "/api/ready").then((response) => response.json())));
+  for (const body of responses) assert.deepEqual(body.versions, { kujo: "fixture-ready\n", workcell: "fixture-ready\n", eval: "fixture-ready\n" });
+  assert.equal((await fs.readFile(log, "utf8")).trim().split("\n").length, 3);
+});

@@ -34,22 +34,25 @@ export class AccessGate {
 
   purge() {
     const time = this.now();
-    for (const [digest, expires] of this.sessions) if (expires <= time) this.sessions.delete(digest);
+    for (const [digest, session] of this.sessions) if (session.expires <= time) this.sessions.delete(digest);
   }
 
   issue() {
     this.purge();
     while (this.sessions.size >= LIMITS.maxAccessSessions) this.sessions.delete(this.sessions.keys().next().value);
     const token = this.randomBytes(32).toString("hex");
-    this.sessions.set(sha256(token), this.now() + LIMITS.accessTtlMs);
+    this.sessions.set(sha256(token), { expires: this.now() + LIMITS.accessTtlMs, workspace: this.randomBytes(16).toString("hex") });
     return token;
   }
 
-  authenticate(header) {
-    if (!this.enabled) return true;
+  workspace(header) {
     this.purge();
     const token = cookieValue(header, this.cookieName);
-    return Boolean(token && /^[a-f0-9]{64}$/.test(token) && this.sessions.has(sha256(token)));
+    return token && /^[a-f0-9]{64}$/.test(token) ? this.sessions.get(sha256(token))?.workspace ?? null : null;
+  }
+
+  authenticate(header) {
+    return !this.enabled || Boolean(this.workspace(header));
   }
 
   revoke(header) {
