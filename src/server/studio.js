@@ -1,13 +1,22 @@
 import crypto from "node:crypto";
+import { constants } from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { LIMITS, PUBLIC_POLICY } from "./limits.js";
 
 const SAFE_ID = /^(p|r|e)_[a-f0-9]{16}$/;
 const SAFE_PATH = /^[A-Za-z0-9][A-Za-z0-9._\-/]{0,239}$/;
 const SKIP_FILES = new Set([".git"]);
 const PROTECTED_FILES = new Set(["workcell.json"]);
+const HOST_ENV_KEYS = [
+  "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
+  "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+  "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+];
+const hostEnv = Object.fromEntries(HOST_ENV_KEYS.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
+const gitEnv = { ...hostEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0" };
 
 export class StudioError extends Error {
   constructor(code, message, status = 400, suggestedTools = []) {
@@ -21,7 +30,7 @@ export class StudioError extends Error {
 const id = (prefix) => `${prefix}_${crypto.randomBytes(8).toString("hex")}`;
 const now = () => new Date().toISOString();
 const bounded = (value, max = LIMITS.toolOutputChars) => {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
   const suffix = "\n… output truncated by Studio";
   return text.length <= max ? text : `${text.slice(0, max - suffix.length)}${suffix}`;
 };
@@ -42,22 +51,65 @@ async function exists(target) {
 }
 
 async function readJson(file, fallback = null) {
-  try { return JSON.parse(await fsp.readFile(file, "utf8")); } catch { return fallback; }
+  try { return JSON.parse(await readBounded(file, LIMITS.evidenceBytes)); } catch { return fallback; }
+}
+
+async function readBounded(file, maxBytes) {
+  const handle = await fsp.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxBytes) throw new StudioError("file_too_large", `Readable files are limited to ${maxBytes} bytes.`, 413);
+    const buffer = Buffer.allocUnsafe(info.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== info.size) throw new StudioError("file_changed", "File changed while it was being read. Retry shortly.", 409);
+    return buffer.subarray(0, offset);
+  } finally {
+    await handle.close();
+  }
 }
 
 async function writeJson(file, value) {
   await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  await fsp.writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await fsp.rename(temp, file);
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fsp.writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    await fsp.rename(temp, file);
+  } finally {
+    await fsp.rm(temp, { force: true });
+  }
 }
 
 function run(command, args, options = {}) {
-  const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: LIMITS.logBytes * 4, ...options });
+  const result = spawnSync(command, args, { encoding: "utf8", timeout: 10000, maxBuffer: LIMITS.logBytes * 4, env: gitEnv, ...options });
   if (result.status !== 0) {
     throw new StudioError("operation_failed", bounded(result.stderr || result.stdout || `${command} failed`), 422);
   }
   return result.stdout.trim();
+}
+
+function probe(command, args, options = {}) {
+  return new Promise((resolve) => {
+    execFile(command, args, { encoding: "utf8", timeout: 5000, maxBuffer: LIMITS.logBytes, env: hostEnv, ...options },
+      (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr }));
+  });
+}
+
+function gitPath(relative) {
+  return typeof relative === "string" && relative.toLowerCase().split("/").includes(".git");
+}
+
+function protectedPath(relative) {
+  return typeof relative === "string" && (PROTECTED_FILES.has(relative.toLowerCase()) || gitPath(relative));
+}
+
+function validPath(relative) {
+  return typeof relative === "string" && SAFE_PATH.test(relative) &&
+    relative.split("/").every((segment) => segment && !segment.endsWith("."));
 }
 
 export class Studio {
@@ -68,9 +120,11 @@ export class Studio {
     this.kujoBin = kujoBin;
     this.evalMain = evalMain;
     this.workcellTmp = process.env.STUDIO_WORKCELL_TMP || path.dirname(dataRoot);
+    this.workcellEnv = { ...gitEnv, KUJO: this.kujoBin, TMPDIR: this.workcellTmp };
     this.active = new Map();
     this.creationLocks = new Set();
     this.projectLocks = new Set();
+    this.activityWrites = new Map();
     this.listeners = new Set();
   }
 
@@ -88,12 +142,23 @@ export class Studio {
     this.cleanupTimer.unref();
   }
 
-  readiness() {
-    const kujo = spawnSync(this.kujoBin, ["--version"], { encoding: "utf8", timeout: 5000 });
-    const workcell = spawnSync(this.workcellBin, ["--version"], { encoding: "utf8", timeout: 5000, env: { ...process.env, KUJO: this.kujoBin } });
-    const evalCli = spawnSync(this.kujoBin, ["run", this.evalMain, "version"], { encoding: "utf8", timeout: 10000 });
-    const checks = { kujo: kujo.status === 0, workcell: workcell.status === 0, eval: evalCli.status === 0, docker_image: spawnSync("docker", ["image", "inspect", "kujolang/workcell-kujo:local"], { stdio: "ignore", timeout: 5000 }).status === 0 };
-    return { ok: Object.values(checks).every(Boolean), service: "kujo-workcell-studio", checks, versions: { kujo: bounded(kujo.stdout, 80), workcell: bounded(workcell.stdout, 80), eval: bounded(evalCli.stdout, 100) } };
+  async readiness() {
+    if (this.readyUntil > Date.now()) return this.readyResult;
+    if (!this.readyProbe) {
+      this.readyProbe = Promise.all([
+        probe(this.kujoBin, ["--version"]),
+        probe(this.workcellBin, ["--version"], { env: this.workcellEnv }),
+        probe(this.kujoBin, ["run", this.evalMain, "version"], { timeout: 10000 }),
+        probe("docker", ["image", "inspect", "--format", "{{.Id}}", "kujolang/workcell-kujo:local"]),
+      ]).then(([kujo, workcell, evalCli, docker]) => {
+        const checks = { kujo: kujo.ok, workcell: workcell.ok, eval: evalCli.ok, docker_image: docker.ok };
+        const versions = { kujo: bounded(kujo.stdout, 80), workcell: bounded(workcell.stdout, 80), eval: bounded(evalCli.stdout, 100) };
+        this.readyResult = { ok: Object.values(checks).every(Boolean), service: "kujo-workcell-studio", checks, versions };
+        this.readyUntil = Date.now() + 5000;
+        return this.readyResult;
+      }).finally(() => { this.readyProbe = null; });
+    }
+    return this.readyProbe;
   }
 
   emit(event) {
@@ -145,16 +210,16 @@ export class Studio {
   }
 
   validateMutationPath(relative) {
-    if (typeof relative !== "string" || !SAFE_PATH.test(relative) || relative.includes("//") || relative.split("/").includes("..") || path.isAbsolute(relative) || relative.includes("\0") || relative.includes("\\")) {
+    if (!validPath(relative)) {
       throw new StudioError("invalid_patch", "Every patched path must be a normalized project-relative path.", 400);
     }
-    if (PROTECTED_FILES.has(relative) || relative.split("/").includes(".git")) throw new StudioError("protected_file", "Patches cannot modify Studio policy or Git control files.", 403, ["inspect_policy"]);
+    if (protectedPath(relative)) throw new StudioError("protected_file", "Patches cannot modify Studio policy or Git control files.", 403, ["inspect_policy"]);
   }
 
   async safeFile(sessionId, projectId, relative, { allowMissing = false } = {}) {
     await this.requireProject(sessionId, projectId);
-    if (typeof relative === "string" && relative.split("/").includes(".git")) throw new StudioError("protected_file", "Git control files are not exposed through project file capabilities.", 403);
-    if (typeof relative !== "string" || !SAFE_PATH.test(relative) || relative.includes("//") || relative.split("/").includes("..") || path.isAbsolute(relative) || relative.includes("\0") || relative.includes("\\")) {
+    if (gitPath(relative)) throw new StudioError("protected_file", "Git control files are not exposed through project file capabilities.", 403);
+    if (!validPath(relative)) {
       throw new StudioError("invalid_path", "Path must be a normalized project-relative path.", 400);
     }
     const repo = this.repoRoot(sessionId, projectId);
@@ -162,10 +227,8 @@ export class Studio {
     if (!target.startsWith(`${path.resolve(repo)}${path.sep}`)) throw new StudioError("path_escape", "Path escapes the project workspace.", 403);
     let cursor = target;
     while (cursor !== repo && cursor.startsWith(repo)) {
-      if (await exists(cursor)) {
-        const stat = await fsp.lstat(cursor);
-        if (stat.isSymbolicLink()) throw new StudioError("symlink_rejected", "Symlinks are not allowed in project file operations.", 403);
-      }
+      const stat = await fsp.lstat(cursor).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+      if (stat?.isSymbolicLink()) throw new StudioError("symlink_rejected", "Symlinks are not allowed in project file operations.", 403);
       cursor = path.dirname(cursor);
     }
     if (!allowMissing && !(await exists(target))) throw new StudioError("file_not_found", "Project file does not exist.", 404, ["list_files"]);
@@ -216,9 +279,16 @@ export class Studio {
 
   async activity(sessionId, projectId, actor, action, summary, runId = null) {
     const file = path.join(this.projectRoot(sessionId, projectId), "activity.json");
-    const items = await readJson(file, []);
-    items.push({ id: crypto.randomUUID(), timestamp: now(), actor_type: actor, action, summary: String(summary).slice(0, 180), run_id: runId });
-    await writeJson(file, items.slice(-100));
+    const previous = this.activityWrites.get(file) || Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      const items = await readJson(file, []);
+      const actorType = typeof actor === "string" ? actor.slice(0, 40) : "human_or_agent";
+      items.push({ id: crypto.randomUUID(), timestamp: now(), actor_type: actorType, action, summary: String(summary).slice(0, 180), run_id: runId });
+      await writeJson(file, items.slice(-100));
+    });
+    this.activityWrites.set(file, next);
+    try { await next; }
+    finally { if (this.activityWrites.get(file) === next) this.activityWrites.delete(file); }
   }
 
   async listFiles(sessionId, projectId) {
@@ -243,10 +313,9 @@ export class Studio {
 
   async readFile(sessionId, projectId, relative) {
     const target = await this.safeFile(sessionId, projectId, relative);
-    const stat = await fsp.stat(target);
-    if (!stat.isFile() || stat.size > LIMITS.fileBytes) throw new StudioError("file_too_large", `Readable files are limited to ${LIMITS.fileBytes} bytes.`, 413);
-    const content = await fsp.readFile(target, "utf8");
-    return { ok: true, path: relative, bytes: stat.size, content: bounded(content, 1200), truncated: content.length > 1200, content_is_untrusted: true };
+    const bytes = await readBounded(target, LIMITS.fileBytes);
+    const content = bytes.toString("utf8");
+    return { ok: true, path: relative, bytes: bytes.length, content: bounded(content, 1200), truncated: content.length > 1200, content_is_untrusted: true };
   }
 
   async projectUsage(repo) {
@@ -257,11 +326,17 @@ export class Studio {
         const full = path.join(dir, entry.name);
         const stat = await fsp.lstat(full);
         if (stat.isSymbolicLink()) throw new StudioError("symlink_rejected", "Project contains a symlink.", 403);
-        if (entry.isDirectory()) await walk(full); else { files += 1; bytes += stat.size; }
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else {
+          if (!stat.isFile()) throw new StudioError("invalid_path", "Projects can contain only regular files and directories.", 400);
+          files += 1;
+          bytes += stat.size;
+          if (files > LIMITS.projectFiles || bytes > LIMITS.projectBytes) throw new StudioError("project_limit", "Project size limit exceeded.", 413);
+        }
       }
     };
     await walk(repo);
-    if (files > LIMITS.projectFiles || bytes > LIMITS.projectBytes) throw new StudioError("project_limit", "Project size limit exceeded.", 413);
     return { files, bytes };
   }
 
@@ -280,16 +355,20 @@ export class Studio {
   async writeFile(sessionId, projectId, relative, content, actor = "agent") {
     if (typeof content !== "string" || Buffer.byteLength(content) > LIMITS.fileBytes) throw new StudioError("file_too_large", `Writes are limited to ${LIMITS.fileBytes} bytes.`, 413);
     const target = await this.safeFile(sessionId, projectId, relative, { allowMissing: true });
-    if (PROTECTED_FILES.has(relative) || relative.split("/").includes(".git")) throw new StudioError("protected_file", "Studio execution policy files are read-only through project mutation tools.", 403, ["inspect_policy"]);
+    if (protectedPath(relative)) throw new StudioError("protected_file", "Studio execution policy files are read-only through project mutation tools.", 403, ["inspect_policy"]);
     const unlock = this.lockProject(sessionId, projectId);
     try {
       await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-      await fsp.writeFile(target, content, { encoding: "utf8", mode: 0o600 });
+      const handle = await fsp.open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+      try {
+        if (!(await handle.stat()).isFile()) throw new StudioError("invalid_path", "Project writes require a regular file.", 400);
+        await handle.writeFile(content, "utf8");
+      } finally { await handle.close(); }
       await this.commitMutation(sessionId, projectId, `Update ${relative}`);
     } catch (error) {
       const repo = this.repoRoot(sessionId, projectId);
-      spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore" });
-      spawnSync("git", ["clean", "-fd"], { cwd: repo, stdio: "ignore" });
+      spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore", env: gitEnv, timeout: 10000 });
+      spawnSync("git", ["clean", "-fd"], { cwd: repo, stdio: "ignore", env: gitEnv, timeout: 10000 });
       throw error;
     } finally {
       unlock();
@@ -302,22 +381,23 @@ export class Studio {
     if (typeof patchText !== "string" || Buffer.byteLength(patchText) > LIMITS.patchBytes) throw new StudioError("patch_too_large", `Patches are limited to ${LIMITS.patchBytes} bytes.`, 413);
     if (/^diff --git a\/(?:\/|\.\.)/m.test(patchText) || /^(?:---|\+\+\+)\s+(?:\/|[ab]\/\.\.)/m.test(patchText)) throw new StudioError("invalid_patch", "Patch paths must stay project-relative.", 400);
     const patchPaths = [...patchText.matchAll(/^(?:diff --git a\/|--- a\/|\+\+\+ b\/)([^\t\n]+)/gm)].map((match) => match[1]);
-    if (patchPaths.some((candidate) => PROTECTED_FILES.has(candidate) || candidate.split("/").includes(".git"))) throw new StudioError("protected_file", "Patches cannot modify Studio policy or Git control files.", 403, ["inspect_policy"]);
+    if (patchPaths.some(protectedPath)) throw new StudioError("protected_file", "Patches cannot modify Studio policy or Git control files.", 403, ["inspect_policy"]);
     const repo = this.repoRoot(sessionId, projectId);
     await this.requireProject(sessionId, projectId);
     const unlock = this.lockProject(sessionId, projectId);
     try {
-      const proc = spawnSync("git", ["apply", "--check", "--whitespace=error-all", "-"], { cwd: repo, input: patchText, encoding: "utf8", maxBuffer: LIMITS.patchBytes * 2 });
+      const gitOptions = { cwd: repo, encoding: "utf8", env: gitEnv, timeout: 10000, maxBuffer: LIMITS.patchBytes * 2 };
+      const proc = spawnSync("git", ["apply", "--check", "--whitespace=error-all", "-"], { ...gitOptions, input: patchText });
       if (proc.status !== 0) throw new StudioError("patch_rejected", bounded(proc.stderr || "Patch did not apply cleanly."), 422, ["read_file", "get_diff"]);
-      const applied = spawnSync("git", ["apply", "--whitespace=error-all", "-"], { cwd: repo, input: patchText, encoding: "utf8", maxBuffer: LIMITS.patchBytes * 2 });
+      const applied = spawnSync("git", ["apply", "--whitespace=error-all", "-"], { ...gitOptions, input: patchText });
       if (applied.status !== 0) throw new StudioError("patch_failed", bounded(applied.stderr), 422);
-      const changed = spawnSync("git", ["ls-files", "-m", "-d", "-o", "--exclude-standard", "-z"], { cwd: repo, encoding: "utf8", maxBuffer: LIMITS.patchBytes * 2 });
+      const changed = spawnSync("git", ["ls-files", "-m", "-d", "-o", "--exclude-standard", "-z"], gitOptions);
       if (changed.status !== 0) throw new StudioError("patch_failed", "Studio could not validate patched paths.", 422);
       for (const candidate of changed.stdout.split("\0").filter(Boolean)) this.validateMutationPath(candidate);
       await this.commitMutation(sessionId, projectId, "Apply agent patch");
     } catch (error) {
-      spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore" });
-      spawnSync("git", ["clean", "-fd"], { cwd: repo, stdio: "ignore" });
+      spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore", env: gitEnv, timeout: 10000 });
+      spawnSync("git", ["clean", "-fd"], { cwd: repo, stdio: "ignore", env: gitEnv, timeout: 10000 });
       throw error;
     } finally {
       unlock();
@@ -329,9 +409,8 @@ export class Studio {
   async inspectPolicy(sessionId, projectId) {
     const meta = await this.requireProject(sessionId, projectId);
     const repo = this.repoRoot(sessionId, projectId);
-    const definition = JSON.parse(await fsp.readFile(path.join(repo, "workcell.json"), "utf8"));
-    const validation = spawnSync(this.workcellBin, ["validate", "--file", "workcell.json"], { cwd: repo, encoding: "utf8", maxBuffer: LIMITS.logBytes });
-    const guard = spawnSync(this.kujoBin, ["run", path.join(this.root, "src/domain/policy_guard.kujo"), "--", "workcell.json"], { cwd: repo, encoding: "utf8", maxBuffer: LIMITS.logBytes });
+    const validation = spawnSync(this.workcellBin, ["validate", "--file", "workcell.json"], { cwd: repo, encoding: "utf8", env: this.workcellEnv, timeout: 10000, maxBuffer: LIMITS.logBytes });
+    const guard = spawnSync(this.kujoBin, ["run", path.join(this.root, "src/domain/policy_guard.kujo"), "--", "workcell.json"], { cwd: repo, encoding: "utf8", env: hostEnv, timeout: 10000, maxBuffer: LIMITS.logBytes });
     let guardResult = null; try { guardResult = JSON.parse(guard.stdout.trim()); } catch {}
     return { ok: validation.status === 0 && guard.status === 0, project_id: meta.id, policy: PUBLIC_POLICY, definition_valid: validation.status === 0, public_profile_valid: guard.status === 0, policy_guard: guardResult, validation_summary: bounded(validation.stdout || validation.stderr, 300) };
   }
@@ -350,13 +429,13 @@ export class Studio {
     await fsp.mkdir(output, { recursive: true, mode: 0o700 });
     const state = { id: runId, project_id: projectId, status: "preparing", started_at: now(), completed_at: null, exit_category: null, workload_exit_code: null, duration_ms: null, summary: "Workcell is preparing a disposable workspace." };
     await writeJson(path.join(output, "studio-run.json"), state);
-    meta.latest_run_id = runId; meta.status = "executing"; meta.updated_at = now();
+    meta.latest_run_id = runId; meta.latest_eval_id = null; meta.status = "executing"; meta.updated_at = now();
     await writeJson(this.projectMeta(sessionId, projectId), meta);
     await this.activity(sessionId, projectId, "human_or_agent", "run_workcell", "Workcell run started", runId);
     const started = Date.now();
     state.status = "running"; state.summary = "Workcell is executing inside the enforced boundary.";
     await writeJson(path.join(output, "studio-run.json"), state);
-    const child = spawn(this.workcellBin, ["run", "--file", path.join(repo, "workcell.json"), "--repo", repo, "--output", output, "--no-pull"], { cwd: repo, env: { ...process.env, KUJO: this.kujoBin, TMPDIR: this.workcellTmp }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(this.workcellBin, ["run", "--file", path.join(repo, "workcell.json"), "--repo", repo, "--output", output, "--no-pull"], { cwd: repo, env: this.workcellEnv, stdio: ["ignore", "pipe", "pipe"] });
     const active = { child, kind: "run", sessionId, projectId };
     this.active.set(runId, active);
     let stdout = ""; let stderr = "";
@@ -370,17 +449,18 @@ export class Studio {
         const evidenceEntry = entries.find((entry) => entry.isDirectory() && entry.name.startsWith("wc-"));
         if (evidenceEntry) state.workcell_run_dir = evidenceEntry.name;
         const evidenceRoot = evidenceEntry ? path.join(output, evidenceEntry.name) : output;
-        const receipt = await readJson(path.join(evidenceRoot, "receipt.json"), {});
+        const receipt = await readJson(path.join(evidenceRoot, "receipt.json"));
         const cancelled = active.terminationReason === "cancelled";
-        state.status = cancelled ? "cancelled" : code === 0 ? "completed" : "failed";
+        const completed = code === 0 && receipt?.schema_version === "workcell-receipt/v1";
+        state.status = cancelled ? "cancelled" : completed ? "completed" : "failed";
         state.completed_at = now(); state.duration_ms = Date.now() - started;
-        state.exit_category = cancelled ? "cancelled" : this.exitCategory(code);
+        state.exit_category = cancelled ? "cancelled" : code === 0 && !completed ? "internal_failure" : this.exitCategory(code);
         state.workload_exit_code = receipt?.exit_code ?? null;
-        state.summary = cancelled ? "Run cancelled; Workcell cleanup was requested." : code === 0 ? "Execution succeeded; evidence collected." : `Workcell ended with ${state.exit_category}.`;
+        state.summary = cancelled ? "Run cancelled; Workcell cleanup was requested." : completed ? "Execution succeeded; evidence collected." : `Workcell ended with ${state.exit_category}.`;
         state.stdout = bounded(stdout, 1200); state.stderr = bounded(stderr, 1200);
         await writeJson(path.join(output, "studio-run.json"), state);
         const current = await this.requireProject(sessionId, projectId);
-        current.status = cancelled ? "cancelled" : code === 0 ? "needs_verification" : "failed"; current.updated_at = now();
+        current.status = cancelled ? "cancelled" : completed ? "needs_verification" : "failed"; current.updated_at = now();
         await writeJson(this.projectMeta(sessionId, projectId), current);
         await this.activity(sessionId, projectId, "workcell", "run_complete", state.summary, runId);
         this.emit({ type: "run", project_id: projectId, run_id: runId, session_id: sessionId });
@@ -409,7 +489,7 @@ export class Studio {
     const evidenceRoot = state.workcell_run_dir ? path.join(root, state.workcell_run_dir) : root;
     const receipt = await readJson(path.join(evidenceRoot, "receipt.json"), null);
     const changes = await readJson(path.join(evidenceRoot, "changes.json"), null);
-    return { ok: true, run: { ...state, stdout: bounded(state.stdout || "", 600), stderr: bounded(state.stderr || "", 600) }, evidence: { receipt: receipt ? { schema: receipt.schema || receipt.contract || "workcell-receipt/v1", status: receipt.status || null, cleanup: receipt.cleanup || null, verification: receipt.verification || null } : null, changes }, content_is_untrusted: true };
+    return { ok: true, run: { ...state, stdout: bounded(state.stdout || "", 600), stderr: bounded(state.stderr || "", 600) }, evidence: { receipt: receipt ? { schema: receipt.schema_version || receipt.schema || receipt.contract || null, status: receipt.status || null, cleanup: receipt.cleanup || null, verification: receipt.verification || null } : null, changes }, content_is_untrusted: true };
   }
 
   async cancelRun(sessionId, projectId, runId) {
@@ -461,9 +541,12 @@ export class Studio {
     await writeJson(suitePath, suite);
     const normalized = { id: evalId, project_id: projectId, run_id: runId, status: "running", passed: 0, failed: 0, skipped: 0, duration_ms: null, summary: "Kujo Eval is running deterministic artifact checks.", report_reference: path.relative(this.projectRoot(sessionId, projectId), path.join(output, "summary.json")), manifest_reference: path.relative(this.projectRoot(sessionId, projectId), path.join(output, "artifact-manifest.json")) };
     await writeJson(path.join(output, "studio-eval.json"), normalized);
-    meta.latest_eval_id = evalId; meta.status = "verifying"; meta.updated_at = now(); await writeJson(this.projectMeta(sessionId, projectId), meta);
+    if (meta.latest_run_id === runId) {
+      meta.latest_eval_id = evalId; meta.status = "verifying"; meta.updated_at = now();
+      await writeJson(this.projectMeta(sessionId, projectId), meta);
+    }
     const started = Date.now();
-    const child = spawn(this.kujoBin, ["run", this.evalMain, "run", suitePath, "--output-dir", output, "--artifact-checksums", "--json"], { cwd: this.root, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(this.kujoBin, ["run", this.evalMain, "run", suitePath, "--output-dir", output, "--artifact-checksums", "--json"], { cwd: this.root, env: hostEnv, stdio: ["ignore", "pipe", "pipe"] });
     const active = { child, kind: "eval", sessionId, projectId, runId };
     this.active.set(evalId, active);
     let stdout = ""; let stderr = "";
@@ -475,15 +558,22 @@ export class Studio {
       try {
         clearTimeout(timeout); clearTimeout(active.killTimer);
         const summary = await readJson(path.join(output, "summary.json"), {});
-        normalized.status = active.terminationReason === "cancelled" ? "cancelled" : code === 0 ? "passed" : "failed";
+        const passed = summary.passed ?? summary.passed_tests;
+        const failed = summary.failed ?? summary.failed_tests;
+        const confirmed = code === 0 && passed === tests.length && failed === 0;
+        normalized.status = active.terminationReason === "cancelled" ? "cancelled" : !active.terminationReason && confirmed ? "passed" : "failed";
         normalized.passed = summary.passed ?? summary.passed_tests ?? 0;
         normalized.failed = summary.failed ?? summary.failed_tests ?? (code === 0 ? 0 : 1);
         normalized.skipped = summary.skipped ?? 0; normalized.duration_ms = summary.duration_ms ?? Date.now() - started;
-        normalized.summary = active.terminationReason === "timeout" ? "Eval exceeded its 30-second limit and was stopped." : active.terminationReason === "cancelled" ? "Eval cancelled; the evaluator process was stopped." : code === 0 ? "Deterministic Eval checks passed." : "One or more deterministic Eval checks failed.";
+        normalized.summary = active.terminationReason === "timeout" ? "Eval exceeded its 30-second limit and was stopped." : active.terminationReason === "cancelled" ? "Eval cancelled; the evaluator process was stopped." : confirmed ? "Deterministic Eval checks passed." : "Deterministic Eval did not confirm all checks.";
         normalized.stdout = bounded(stdout, 600); normalized.stderr = bounded(stderr, 600);
         await writeJson(path.join(output, "studio-eval.json"), normalized);
         const current = await this.requireProject(sessionId, projectId);
-        current.status = normalized.status === "passed" ? "verified" : normalized.status; current.updated_at = now(); await writeJson(this.projectMeta(sessionId, projectId), current);
+        if (current.latest_run_id === runId && current.latest_eval_id === evalId) {
+          current.status = normalized.status === "passed" ? "verified" : normalized.status;
+          current.updated_at = now();
+          await writeJson(this.projectMeta(sessionId, projectId), current);
+        }
         await this.activity(sessionId, projectId, "eval", "run_eval", normalized.summary, runId); this.emit({ type: "eval", project_id: projectId, run_id: runId, eval_id: evalId, session_id: sessionId });
       } catch (error) {
         console.error("Eval finalization failed", error);
@@ -522,13 +612,13 @@ export class Studio {
     const runRoot = this.runRoot(sessionId, projectId, runId);
     const stored = await readJson(path.join(runRoot, "studio-run.json"), {});
     const root = stored.workcell_run_dir ? path.join(runRoot, stored.workcell_run_dir) : runRoot;
-    const result = spawnSync(this.workcellBin, ["verify", "--run", root, "--json"], { encoding: "utf8", maxBuffer: LIMITS.logBytes, timeout: 15000, env: { ...process.env, KUJO: this.kujoBin, TMPDIR: this.workcellTmp } });
+    const result = spawnSync(this.workcellBin, ["verify", "--run", root, "--json"], { encoding: "utf8", maxBuffer: LIMITS.logBytes, timeout: 15000, env: this.workcellEnv });
     let details = null; try { details = JSON.parse(result.stdout); } catch {}
     let evalVerified = null;
     if (evalId) {
       this.validateId(evalId, "e");
       const evalOutput = path.join(runRoot, "eval", evalId);
-      const evalResult = spawnSync(this.kujoBin, ["run", this.evalMain, "verify-manifest", "--output-dir", evalOutput, "--json"], { encoding: "utf8", timeout: 15000, maxBuffer: LIMITS.logBytes });
+      const evalResult = spawnSync(this.kujoBin, ["run", this.evalMain, "verify-manifest", "--output-dir", evalOutput, "--json"], { encoding: "utf8", timeout: 15000, maxBuffer: LIMITS.logBytes, env: hostEnv });
       evalVerified = evalResult.status === 0;
     }
     const safeDetails = sanitizeEvidence(details, [[this.projectRoot(sessionId, projectId), "[project]"], [this.dataRoot, "[studio-data]"]]);
@@ -564,7 +654,13 @@ export class Studio {
     try {
       const exportDir = path.join(this.projectRoot(sessionId, projectId), "exports"); await fsp.mkdir(exportDir, { recursive: true, mode: 0o700 });
       const target = path.join(exportDir, name);
-      run("git", ["archive", "--format=tar.gz", "-o", target, "HEAD"], { cwd: repo });
+      const staged = path.join(exportDir, `.${crypto.randomUUID()}.tar.gz`);
+      try {
+        run("git", ["archive", "--format=tar.gz", "-o", staged, "HEAD"], { cwd: repo });
+        await fsp.rename(staged, target);
+      } finally {
+        await fsp.rm(staged, { force: true });
+      }
     } finally {
       unlock();
     }

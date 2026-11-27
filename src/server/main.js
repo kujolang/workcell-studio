@@ -86,7 +86,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && req.headers["sec-fetch-site"] === "cross-site") throw new StudioError("cross_site_request", "Cross-site state changes are not accepted.", 403);
     if (url.pathname === "/api/health") return send(res, 200, { ok: true, service: "kujo-workcell-studio" });
-    if (url.pathname === "/api/ready") { const readiness = studio.readiness(); return send(res, readiness.ok ? 200 : 503, readiness); }
+    if (url.pathname === "/api/ready") { const readiness = await studio.readiness(); return send(res, readiness.ok ? 200 : 503, readiness); }
     if (url.pathname === "/api/auth/status" && req.method === "GET") return send(res, 200, { ok: true, required: access.enabled, authenticated: access.authenticate(req.headers.cookie) });
     if (url.pathname === "/api/auth/login" && req.method === "POST") {
       rateLimit(req, "login"); const input = await body(req);

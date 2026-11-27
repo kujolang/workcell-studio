@@ -5,6 +5,7 @@ export const LIMITS = Object.freeze({
   projectFiles: 64,
   patchBytes: 64 * 1024,
   logBytes: 64 * 1024,
+  evidenceBytes: 256 * 1024,
   toolOutputChars: 1500,
   sessionTtlMs: 2 * 60 * 60 * 1000,
   maxConcurrentRuns: 2,
@@ -18,7 +19,7 @@ export const LIMITS = Object.freeze({
 
 export const PUBLIC_POLICY = Object.freeze({
   profile: "contained-standard",
-  engine: "Kujo Workcell 1.0",
+  engine: "Kujo Workcell 1.3",
   network: "none",
   cpus: 1,
   memory: "256m",
