@@ -46,7 +46,7 @@ trail the human can inspect.
 
 ## Quick start
 
-Requirements: patched Node 22.23.4, 24.22.1, or 26.12.1 (and newer supported patches), Kujo 1.6.0, Git, `jq`, Docker, the sibling
+Requirements: patched Node 22.23.5, 24.22.3, or 26.13.1 (and newer supported patches), Kujo 1.6.0, Git, `jq`, Docker, the sibling
 `kujolang/workcell` and `kujolang/eval` checkouts.
 
 ```bash
