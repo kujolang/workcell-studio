@@ -16,26 +16,35 @@ cleanup() {
   return "$status"
 }
 trap cleanup EXIT
-google-chrome --version
-STUDIO_DATA_ROOT="$DATA_ROOT/data" PORT=4183 node src/server/main.js >"$DATA_ROOT/server.log" 2>&1 &
+CHROME_BIN="${CHROME_BIN:-google-chrome}"
+STUDIO_PORT="${STUDIO_WEBMCP_PORT:-4183}"
+STUDIO_URL="http://127.0.0.1:$STUDIO_PORT"
+"$CHROME_BIN" --version
+STUDIO_DATA_ROOT="$DATA_ROOT/data" PORT="$STUDIO_PORT" node src/server/main.js >"$DATA_ROOT/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 50); do
-  if curl -fsS http://127.0.0.1:4183/api/ready >/dev/null; then break; fi
+  if curl -fsS --max-time 12 "$STUDIO_URL/api/ready" >/dev/null 2>&1; then break; fi
   sleep 0.2
 done
-curl -fsS http://127.0.0.1:4183/api/ready >/dev/null
-google-chrome --headless --no-first-run --no-default-browser-check \
+curl -fsS --max-time 12 "$STUDIO_URL/api/ready" >/dev/null
+"$CHROME_BIN" --headless --no-first-run --no-default-browser-check \
   --enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport \
-  --remote-debugging-port=9333 --user-data-dir="$DATA_ROOT/chrome" \
-  http://127.0.0.1:4183 >"$DATA_ROOT/chrome.log" 2>&1 &
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --user-data-dir="$DATA_ROOT/chrome" \
+  "$STUDIO_URL/" >"$DATA_ROOT/chrome.log" 2>&1 &
 CHROME_PID=$!
-for _ in $(seq 1 600); do
+ENDPOINT=
+for _ in $(seq 1 300); do
   if ! kill -0 "$CHROME_PID" 2>/dev/null; then
     echo "Chrome exited before its debugging endpoint was ready" >&2
     exit 1
   fi
-  if curl -fsS http://127.0.0.1:9333/json/list | jq -e 'any(.[]; .url | startswith("http://127.0.0.1:4183"))' >/dev/null; then break; fi
+  if [[ -s "$DATA_ROOT/chrome/DevToolsActivePort" ]] && IFS= read -r CHROME_PORT <"$DATA_ROOT/chrome/DevToolsActivePort" &&
+    [[ "$CHROME_PORT" =~ ^[0-9]+$ ]]; then
+    ENDPOINT="$(curl -fsS --max-time 2 "http://127.0.0.1:$CHROME_PORT/json/list" 2>/dev/null |
+      jq -er --arg url "$STUDIO_URL/" '[.[] | select(.type == "page" and .url == $url)] | first | .webSocketDebuggerUrl // empty' || true)"
+    if [[ -n "$ENDPOINT" ]]; then break; fi
+  fi
   sleep 0.2
 done
-curl -fsS http://127.0.0.1:9333/json/list | jq -e 'any(.[]; .url | startswith("http://127.0.0.1:4183"))' >/dev/null
-timeout 240 npm run webmcp:smoke
+[[ -n "$ENDPOINT" ]] || { echo "Chrome did not expose the Studio page before the deadline" >&2; exit 1; }
+timeout 240 npm run webmcp:smoke -- "$ENDPOINT"
